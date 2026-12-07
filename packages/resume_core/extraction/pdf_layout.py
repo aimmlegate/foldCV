@@ -7,6 +7,7 @@ from statistics import median
 import pymupdf
 
 from packages.resume_core.models.contracts import SourceStructure
+from packages.resume_core.period_text import wraps
 
 
 @dataclass(frozen=True)
@@ -42,12 +43,36 @@ def _aligned(first, second, scale):
     return matches / len(first)
 
 
+def _clusters(lines, scale):
+    """Consecutive lines of a narrow margin separated by at most 1.5 font sizes (e.g., a period and its duration)."""
+    ordered = sorted(lines, key=lambda line: (line.box[1], line.box[0], line.number))
+    groups = []
+    for line in ordered:
+        if groups and line.box[1] - groups[-1][-1].box[3] <= scale * 1.5:
+            groups[-1].append(line)
+        else:
+            groups.append([line])
+    return groups
+
+
+def _overlaps_row(line, other, scale):
+    return any(min(line.box[3], item.box[3]) - max(line.box[1], item.box[1]) > scale * .3
+               or abs(line.box[1] - item.box[1]) < scale * .6 for item in other)
+
+
 def _side_labels(left, right, scale):
     for narrow, wide in ((left, right), (right, left)):
         width = max(line.box[2] - line.box[0] for line in narrow)
         other_width = max(line.box[2] - line.box[0] for line in wide)
-        if (width <= 12 * scale and width < other_width * .65 and
-                len(wide) >= len(narrow) * 1.5 and _aligned(narrow, wide, scale) >= .8):
+        if not (width <= 12 * scale and width < other_width * .65 and len(wide) >= len(narrow) * 1.5):
+            continue
+        if _aligned(narrow, wide, scale) >= .8:
+            return True
+        # Sparse multi-line margin labels (such as a 2-3 line period + duration block per job): each label cluster's
+        # first line aligns with a row on the wide side while its lower lines sit in the padding below the title.
+        groups = _clusters(narrow, scale)
+        if (_dense(narrow, scale) < .5 and groups and max(len(group) for group in groups) <= 3
+                and sum(1 for group in groups if _overlaps_row(group[0], wide, scale)) / len(groups) >= .8):
             return True
     return False
 
@@ -174,6 +199,49 @@ def _order_parts(lines, path=(), uncertain=False, depth=0):
     return [(line, path, uncertain) for line in ordered]
 
 
+def _merge_wrapped_periods(lines):
+    """Join two stacked lines in the same visual column when they form one wrapped period («Окт 2025 –» / «сейчас»),
+    even when PyMuPDF placed them in separate text blocks or another column sits on the same row."""
+    if len(lines) < 2:
+        return lines
+    scale = median(line.size for line in lines)
+    by_y = sorted(range(len(lines)), key=lambda i: (lines[i].box[1], lines[i].box[0], lines[i].number))
+    absorbed, merged = set(), {}
+    for pos, idx in enumerate(by_y):
+        if idx in absorbed:
+            continue
+        first = lines[idx]
+        candidate = None
+        for other_idx in by_y[pos + 1:]:
+            if other_idx in absorbed:
+                continue
+            second = lines[other_idx]
+            gap = second.box[1] - first.box[3]
+            if gap > scale * 1.5:
+                break
+            if gap < -scale * .2:
+                continue
+            if abs(first.box[0] - second.box[0]) > scale * 1.5:
+                continue
+            if min(first.box[2], second.box[2]) <= max(first.box[0], second.box[0]):
+                continue
+            candidate = other_idx
+            break
+        if candidate is None:
+            continue
+        second = lines[candidate]
+        if (first.bold == second.bold and first.uncertain == second.uncertain
+                and abs(first.size - second.size) < .5 and wraps(first.text, second.text)):
+            box = (min(first.box[0], second.box[0]), min(first.box[1], second.box[1]),
+                   max(first.box[2], second.box[2]), max(first.box[3], second.box[3]))
+            merged[idx] = Line(first.block, first.number, first.text + second.text, box,
+                               first.size, first.bold, first.uncertain)
+            absorbed.add(candidate)
+    if not absorbed:
+        return lines
+    return [merged.get(i, line) for i, line in enumerate(lines) if i not in absorbed]
+
+
 def page_blocks(page):
     """Yield exact text fragments in inferred order, with their visual cues."""
     flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
@@ -194,6 +262,7 @@ def page_blocks(page):
                               tuple(line.get("dir", (1, 0))) != (1.0, 0.0)))
     if not lines:
         return
+    lines = _merge_wrapped_periods(lines)
     ordered = _order(lines)
     fragments = []
     for line, path, uncertain in ordered:

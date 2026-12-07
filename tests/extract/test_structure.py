@@ -199,3 +199,43 @@ def test_pdf_list_marker_drawn_lower_than_its_line_is_read_before_it():
     result, _units = view(pdf(rows), "markers.pdf")
     expected = [text for i in range(3) for text in ("*", f"Item {i} opens on this line", f"and item {i} goes on here")]
     assert "".join(u.text for u in result.units).splitlines() == expected
+
+
+def test_pdf_wrapped_period_across_separate_blocks_joins_into_one_unit():
+    # Each line is drawn in its own PDF block beside the employer name at the same Y; wrapped periods stay whole.
+    rows = [
+        (0, 40, 100, "Oct 2025 -", False), (0, 160, 99, "North Wind Ltd", True),
+        (0, 40, 114, "present", False), (0, 160, 114, "Kazan", False),
+        (0, 40, 200, "Sep 2023 -", False), (0, 160, 199, "South Shore Inc", True),
+        (0, 40, 214, "Sep 2025", False), (0, 160, 214, "Perm", False),
+    ]
+    result, _units = view(pdf(rows), "wrapped-periods.pdf")
+    texts = [unit.text for unit in result.units]
+    assert "Oct 2025 -\npresent\n" in texts and "Sep 2023 -\nSep 2025\n" in texts
+
+
+def test_pdf_sparse_multiline_date_margin_stays_with_each_job():
+    # Continuation lines at the top of the wide column followed by jobs whose left margin holds stacked period + duration.
+    rows = [
+        (0, 140, 50, "Continued work line from the previous page at the top", False),
+        (0, 140, 64, "Second continued line of the previous employer here", False),
+    ]
+    jobs = [
+        (120, "Oct 2021 -", "Sep 2024", "3 yrs", "Alpha Works", "Data Engineer"),
+        (290, "Mar 2019 -", "Sep 2021", "2 yrs 7 mos", "Beta Systems", "Backend Developer"),
+        (450, "Jan 2017 -", "Feb 2019", "2 yrs 2 mos", "Gamma Labs", "Analyst"),
+        (610, "May 2015 -", "Dec 2016", "1 yr 8 mos", "Delta Studio", "Intern"),
+    ]
+    for y, start, end, dur, company, role in jobs:
+        rows += [
+            (0, 40, y, start, False), (0, 40, y + 14, end, False), (0, 40, y + 32, dur, False),
+            (0, 140, y - 1, company, True), (0, 140, y + 36, role, False),
+            (0, 140, y + 52, f"Detailed work description for {company} on several systems", False),
+            (0, 140, y + 66, f"Second line of work for {company} with measurable results", False),
+        ]
+    result, _units = view(pdf(rows), "date-margin.pdf")
+    full = "".join(unit.text for unit in result.units)
+    # Continuation stays ahead of the next job's dates, and each job's period sits beside its own employer.
+    assert full.index("Second continued line") < full.index("Oct 2021 -")
+    assert full.index("Alpha Works") < full.index("Mar 2019 -") < full.index("Gamma Labs")
+    assert full.index("Beta Systems") < full.index("Jan 2017 -") < full.index("Delta Studio")

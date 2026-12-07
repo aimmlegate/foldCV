@@ -101,9 +101,11 @@ MAP_RULES = [
     'employer, job_title and period are each {value, line} or null: line is the ref of the line that states it, value '
     'is copied from that line word for word. A project inside a job takes the job\'s employer, job title and period '
     'unless it states its own; those lines may lie outside the entry. null when the CV states none.',
-    'hidden: the lines that hold no content of any block, as ranges: section headings, contacts, personal data and '
-    'administrative lines (desired position or salary, employment type, schedule, citizenship, the date the CV was '
-    'updated). A line with any content of a block is never hidden.',
+    'hidden: the lines that hold no content of any block, as ranges: section headings, contacts, personal data, '
+    'employer metadata (company city, company website, employer industry/sector lines, calculated job duration such '
+    'as «1 год 2 мес»), page numbers, CV update footers, and administrative lines (desired position or salary, '
+    'employment type, schedule, citizenship, the date the CV was updated). A line with any content of a block is '
+    'never hidden.',
     'Use only refs of these lines; never invent text.',
 ]
 
@@ -178,8 +180,9 @@ ENTRY_RULES = [
     'project.description: the lines that describe the product or project (what it is, whom it serves), not duties.',
     'tasks are duties and work done, results are achieved changes and effects. One item per source list item or '
     'sentence line: never split one source item into two or join two.',
-    'Every line of the entry but its header lines goes somewhere: the name, role, role_details, description, '
-    'technologies, a task or a result.',
+    'Every content line of the entry (project name, role, role_details, description, technologies, tasks, results) '
+    'goes somewhere. Leave out employer metadata (company city, website, industry/sector, calculated tenure '
+    'duration), period lines, page numbers and CV update footers.',
 ]
 FORMS = {
     'ranges': 'Long text is given as line ranges {first, last} (both included) and the code copies those lines: '

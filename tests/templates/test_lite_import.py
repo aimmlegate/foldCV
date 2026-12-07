@@ -775,3 +775,120 @@ def test_a_career_wide_section_is_text_with_no_field_and_moves_into_no_job(tmp_p
     assert [(value.reason, value.lines) for value in operation.other_lines if line in value.lines] == [('no_field', [line])]
     assert line in [issue.message for issue in project.import_issues if issue.code == 'IMPORT_LINES_NO_FIELD']
     assert any('Ключевые достижения' in value.lines for value in operation.other_lines if value.reason == 'hidden')
+
+
+def test_page_footers_including_short_counters_and_docx_updated_lines_are_hidden():
+    from packages.resume_core.importing.lite.scheme import Import
+    from tests.extract.test_structure import pdf
+
+    # Multi-page PDF with three items on the same bottom footer row: candidate name, update stamp and short counter.
+    rows = [
+        (0, 40, 50, 'Anna Sample', True),
+        (0, 40, 100, 'Work Experience', True),
+        (0, 40, 140, 'North Wind Ltd', True),
+        (0, 40, 760, 'CV updated 10 Nov 2026 at 12:00', False),
+        (0, 540, 760, '1/3', False),
+        (1, 40, 80, '- Built data pipeline', False),
+        (1, 40, 760, 'Anna Sample', False),
+        (1, 140, 760, 'CV updated 10 Nov 2026 at 12:00', False),
+        (1, 540, 760, '2/3', False),
+        (2, 40, 80, '- Cut report latency in half', False),
+        (2, 40, 760, 'Anna Sample', False),
+        (2, 140, 760, 'CV updated 10 Nov 2026 at 12:00', False),
+        (2, 540, 760, '3/3', False),
+    ]
+    pdf_source = canonical_source(extract(pdf(rows, pages=3), 'footers.pdf'))
+    pdf_imp = Import([pdf_source], None)
+    found = {pdf_imp.text(ref) for ref in pdf_imp.page_lines()}
+    assert {'1/3', '2/3', '3/3', 'CV updated 10 Nov 2026 at 12:00', 'Anna Sample'} <= found
+    # The candidate's own name at the top of page 1 stays visible (not hidden).
+    top_name = next(line.ref for line in pdf_imp.lines if pdf_imp.text(line.ref) == 'Anna Sample')
+    assert top_name not in pdf_imp.page_lines()
+
+    # Non-page source (DOCX/text) with embedded «Резюме обновлено» footers inside body text.
+    body = ('Анна Пример\n'
+            'Опыт работы\n'
+            'ООО «Северный ветер»\n'
+            'Резюме обновлено 10 ноября 2026 в 12:00\n'
+            '• Реализовала загрузку данных через облачные\n'
+            'Анна Пример • Резюме обновлено 10 ноября 2026 в 12:00\n'
+            'функции и брокер сообщений.\n').encode()
+    txt_imp = Import([canonical_source(extract(body, 'footers.txt'))], None)
+    assert {txt_imp.text(ref) for ref in txt_imp.page_lines()} == {
+        'Резюме обновлено 10 ноября 2026 в 12:00',
+        'Анна Пример • Резюме обновлено 10 ноября 2026 в 12:00',
+    }
+
+
+def test_employer_metadata_split_period_and_phantom_header_card_do_not_become_tasks_or_cards():
+    from packages.resume_core.importing.lite.scheme import Import
+
+    text = '\n'.join([
+        'Анна Пример',                                         # S1
+        'Инженер данных',                                      # S2
+        'Опыт работы',                                         # S3
+        'АО «Северная платформа»',                             # S4  employer
+        'Янв 2020 –',                                          # S5  wrapped period part 1 (separated in source)
+        'Москва example.org/jobs/',                            # S6  employer detail between period halves
+        'сейчас',                                              # S7  wrapped period part 2
+        '6 лет 11 мес',                                        # S8  tenure duration
+        'Информационные технологии, системная интеграция',     # S9  industry 1
+        '• Интернет-компания (поисковики и сервисы)',          # S10 industry 2
+        '• Разработка программного обеспечения',               # S11 industry 3
+        'Телекоммуникации, связь',                             # S12 industry 4
+        '• Мобильная связь',                                   # S13 industry 5
+        'Ведущий инженер данных',                              # S14 job title (10 lines below employer)
+        'Платформа аналитики (2024 — н.в.)',                   # S15 project heading
+        '- Построила ETL-пайплайн на Airflow и ClickHouse',    # S16 real task
+        '1/3',                                                 # S17 stray page counter
+    ]).encode()
+    source = canonical_source(extract(text, 'hh-style.txt'))
+
+    class Scripted:
+        def call(self, kind, block, _prompt, _schema):
+            row = {'kind': kind, 'block': block, 'errorCode': None, 'usage': None}
+            if kind == 'map':
+                return {
+                    'blocks': [
+                        {'block': 'identity', 'ranges': [{'first': 'S1', 'last': 'S2'}]},
+                        {'block': 'projects', 'ranges': [{'first': 'S4', 'last': 'S17'}]},
+                    ],
+                    # Entry 0 mimics a map that turned the hh.ru employer header block into its own entry;
+                    # Entry 1 is the real project entry for the same job, with a split header period (S5 + S7).
+                    'entries': [
+                        {'block': 'projects', 'title': 'Северная платформа', 'first': 'S5', 'last': 'S13',
+                         'employer': {'value': 'АО «Северная платформа»', 'line': 'S4'},
+                         'job_title': {'value': 'Ведущий инженер данных', 'line': 'S14'},
+                         'period': {'value': 'Янв 2020 –', 'line': 'S5'}},
+                        {'block': 'projects', 'title': 'Платформа аналитики', 'first': 'S15', 'last': 'S17',
+                         'employer': {'value': 'АО «Северная платформа»', 'line': 'S4'},
+                         'job_title': {'value': 'Ведущий инженер данных', 'line': 'S14'},
+                         'period': {'value': 'Янв 2020 –', 'line': 'S5'}},
+                    ],
+                    'hidden': [{'first': 'S3', 'last': 'S3'}],
+                }, row
+            if (kind, block) == ('fill', 'identity'):
+                return {'name': 'Анна Пример', 'profession': 'Инженер данных', 'role_family': 'other'}, row
+            if (kind, block) == ('entry', 'projects.0'):
+                # Even if the model echoed a duration line as a task, code drops it and drops the phantom card.
+                return {'project': None, 'role': None, 'role_details': None, 'technologies': [],
+                        'tasks': ['6 лет 11 мес'], 'results': []}, row
+            if (kind, block) == ('entry', 'projects.1'):
+                return {'project': {'name': 'Платформа аналитики', 'description': None},
+                        'role': None, 'role_details': None, 'technologies': ['Airflow', 'ClickHouse'],
+                        'tasks': ['Построила ETL-пайплайн на Airflow и ClickHouse'], 'results': []}, row
+            return None, row
+
+    imp = Import([source], Scripted(), envelope=False, blocks=['identity', 'projects']).run()
+    assert imp.state == 'succeeded'
+    cards, _ev = imp.table['projects']
+    # Phantom employer-header card is dropped; only the real project card remains.
+    assert len(cards) == 1
+    card = cards[0]
+    assert card['company'] == 'АО «Северная платформа»'
+    assert card['project']['name'] == 'Платформа аналитики'
+    # Split period («Янв 2020 –» + «сейчас») completed into ongoing 01.2020..present.
+    assert card['period']['start']['raw'] == '01.2020' and card['period']['ongoing'] is True
+    # Neither employer metadata nor «1/3» leaked into tasks.
+    assert [t['value'] for t in card['tasks']] == ['Построила ETL-пайплайн на Airflow и ClickHouse']
+    assert imp.notes['map']['tidy'].get('emptyDuplicate') == 1

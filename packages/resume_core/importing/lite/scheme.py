@@ -22,6 +22,7 @@ from .words import line_words, unknown_names, words
 
 from packages.resume_core.importing.template_import import ACCOUNT_STOP
 from packages.resume_core.importing.template_map import parse_map, parse_period, uncovered
+from packages.resume_core.period_text import wraps
 from packages.resume_core.template_source_cleanup import without_form
 
 SIDE = ['identity', 'focus', 'education', 'courses', 'location', 'languages', 'opensource', 'portfolio']
@@ -41,10 +42,12 @@ LABEL_ONLY = re.compile(r'^[^\W\d_][^:\n]{0,60}:$')
 NO_REPAIR = FIXES = L3 = True
 # Sub-heading words of one entry: a line of these alone opens a list, with or without a colon.
 SUBHEADS = {'обязанности', 'достижения', 'задачи', 'результаты', 'результат', 'стек', 'технологии', 'роль', 'команда',
-            'описание', 'функции', 'responsibilities', 'achievements', 'results', 'tasks', 'duties', 'stack',
+            'описание', 'функции', 'знания и навыки', 'ключевые достижения', 'основные задачи', 'основные обязанности',
+            'основные достижения', 'стек технологий', 'используемые технологии', 'инструменты',
+            'responsibilities', 'achievements', 'results', 'tasks', 'duties', 'stack',
             'tech stack', 'technologies', 'role', 'team', 'description', 'key results', 'highlights'}
 ABBREVIATIONS = {'inc', 'ltd', 'corp', 'co', 'llc', 'гг', 'др', 'пр', 'т.д', 'т.п', 'etc', 'jr', 'sr'}
-ZONE_GAP = 6   # header lines of one job stand at most this many lines apart
+ZONE_GAP = 16  # header lines of one job (including hh.ru city, site, duration and industry list) stand at most this far apart
 OWN_LINES = ('identity', 'education', 'courses', 'location', 'languages', 'opensource', 'portfolio')
 # A written block (prompts.WRITE): a number in it must stand in the CV, and it is a few sentences, not a page.
 NUMBER = re.compile(r'\d+')
@@ -75,6 +78,16 @@ LONG_RUN = 15  # this many lines in a row that no entry holds: the map is asked 
 COLUMN_MIX = 5  # this many lines of another column in one entry, in no side block: the map is asked for once more
 OWN_ENTRY = 4  # this many lines in a row after a job's header, in no entry, are an entry the map missed
 DURATION = re.compile(r'\(\s*\d[^)]*\)|\b\d+(?:[.,]\d+)?\s*(?:год[а-я]*|лет|месяц[а-я]*|мес\.?|years?|yrs?|months?|mos?)\b', re.I)
+# A line that states only a calculated tenure duration («1 год 2 мес», «6 лет 11 мес», or a wrapped «4 года 10» / «месяцев»).
+DURATION_ONLY = re.compile(
+    r'^[\s()–—-]*\d+(?:[.,]\d+)?\s*(?:год[а-я]*|лет|месяц[а-я]*|мес\.?|years?|yrs?|months?|mos?)'
+    r'(?:\s+\d+(?:[.,]\d+)?\s*(?:год[а-я]*|лет|месяц[а-я]*|мес\.?|years?|yrs?|months?|mos?))?[\s().]*$'
+    r'|^[\s()]*\d+\s*(?:год[а-я]*|лет)\s+\d+[\s()]*$'
+    r'|^[\s()]*(?:месяц[а-я]*|мес\.?|months?)[\s().]*$', re.I)
+# Page counters («1/3», «2 / 6», «Стр. 1 из 3», «Page 2») and repeated CV-updated footers (PDF and DOCX).
+PAGE_COUNTER = re.compile(r'^(?:(?:стр\.?|страница|page|p\.?)\s*)?\d{1,3}(?:\s*(?:/|из|of)\s*\d{1,3})?$', re.I)
+RESUME_FOOTER = re.compile(r'^(?:.{0,80}?[•·|—–-]\s*)?(?:резюме\s+обновлено|cv\s+updated|updated\s+on)\b.{0,60}\d{4}', re.I)
+EDGE_BAND = 15.0  # lines within this vertical distance of a page's top or bottom edge belong to the same header/footer row
 # A stated length in years: a number of one or two digits (so no calendar year) and a year unit.
 YEARS = re.compile(r'(?<![\w.,])(\d{1,2})(?:[.,](\d))?\s*\+?\s*(лет|года|год|г\.?|years?|yrs?)(?![\w])', re.I)
 # Where one list item of a line ends: a semicolon, a bar, a bullet, or a comma that is no decimal comma («1,5 года»).
@@ -422,13 +435,29 @@ class Import:
         self.labels = set(labels)
         return value
 
-    def period_only(self, ref):
-        """A line that states a period and nothing else (its duration and date words aside)."""
-        text = self.text(ref)
+    def period_only_text(self, text):
+        """Whether a text states a period and nothing else (its duration and date words aside)."""
         if parse_period(text) is None:
             return False
         rest = re.findall(r'[^\W\d_]{3,}', DURATION.sub(' ', text).casefold())
         return not [word for word in rest if not DATE_WORD.match(word)]
+
+    def period_only(self, ref):
+        """A line that states a period and nothing else (its duration and date words aside)."""
+        return self.period_only_text(self.text(ref))
+
+    def duration_only_text(self, text):
+        return bool(DURATION_ONLY.fullmatch(text.strip()))
+
+    def duration_only(self, ref):
+        return self.duration_only_text(self.text(ref))
+
+    def page_noise_text(self, text):
+        cleaned = ' '.join(text.split())
+        return bool(PAGE_COUNTER.fullmatch(cleaned) or RESUME_FOOTER.search(cleaned))
+
+    def non_task_noise(self, text):
+        return self.period_only_text(text) or self.duration_only_text(text) or self.page_noise_text(text)
 
     def place(self, value):
         """Without the repair call: a line of projects that no entry holds is an employer detail when it lies among a
@@ -471,11 +500,13 @@ class Import:
                         key=lambda entry: order[entry['lines'][0]], default=None)
             edge = order[before['lines'][-1]] if before else -1
             headed = any(edge < end < first for _start, end in zones)
-            if headed and after is not None and len(run) >= OWN_ENTRY and zone(after) is not None and zone(after)[1] < first:
-                employer = (after['header'].get('employer') or {}).get('value')
-                entries.insert(entries.index(after), {**after, 'title': employer or after['title'], 'lines': list(run)})
-                placed['added'] += 1
-                continue
+            if headed and after is not None and zone(after) is not None and zone(after)[1] < first:
+                real = [ref for ref in run if not self.non_task_noise(self.text(ref))]
+                if len(real) >= OWN_ENTRY:
+                    employer = (after['header'].get('employer') or {}).get('value')
+                    entries.insert(entries.index(after), {**after, 'title': employer or after['title'], 'lines': list(run)})
+                    placed['added'] += 1
+                    continue
             target = after if headed and after is not None else before if before is not None else after
             if target is None:
                 continue
@@ -491,27 +522,36 @@ class Import:
         return value
 
     def page_lines(self):
-        """Lines that repeat at the top or the bottom of several pages (a name header, a contact footer): every one
-        but one at the top of the first page, which may be the CV's own name line."""
+        """Lines that repeat at the top or the bottom of several pages (a name header, a contact footer, page
+        numbers), plus CV-updated footers in any source (PDF or DOCX): every one but a top-edge line on the first
+        page, which may be the CV's own name line."""
+        found = {line.ref for line in self.lines if RESUME_FOOTER.search(self.text(line.ref))}
         units = {unit.id: unit for unit in self.data.source.units}
         pages = {}
         for line in self.lines:
             unit = units.get(line.span.unit_id)
             if unit is None or unit.location.kind != 'page' or unit.structure is None or not unit.structure.bounds:
-                return set()
+                return found
             pages.setdefault(unit.location.index, []).append((unit.structure.bounds[1], self.data.order[line.ref], line.ref))
         if len(pages) < 2:
-            return set()
+            return found
         first_page = {ref for _y, _order, ref in pages[min(pages)]}
         at_edge = {}
         for lines in pages.values():
             lines.sort()
-            for side, part in (('top', lines[:2]), ('bottom', lines[-2:])):
+            top_y, bottom_y = lines[0][0], lines[-1][0]
+            top = [item for item in lines if item[0] <= top_y + EDGE_BAND] or lines[:2]
+            bottom = [item for item in lines if item[0] >= bottom_y - EDGE_BAND] or lines[-2:]
+            if len(top) < 2:
+                top = lines[:2]
+            if len(bottom) < 2:
+                bottom = lines[-2:]
+            for side, part in (('top', top), ('bottom', bottom)):
                 for _y, _order, ref in part:
-                    key = (side, re.sub(r'\d+', '#', fold(self.text(ref))))
-                    if len(key[1]) >= 5:
+                    text = self.text(ref)
+                    key = (side, re.sub(r'\d+', '#', fold(text)))
+                    if len(key[1]) >= 5 or PAGE_COUNTER.fullmatch(text):
                         at_edge.setdefault(key, []).append(ref)
-        found = set()
         for (side, _text), refs in at_edge.items():
             if len(refs) >= 2:
                 found.update(ref for ref in refs if not (side == 'top' and ref in first_page))
@@ -709,6 +749,35 @@ class Import:
                     and (period is None or order[own[0]] > order[period]):
                 entry['header']['period'] = {'value': self.text(own[0]), 'line': own[0]}
                 done['ownPeriod'] += 1
+        # 3a. Complete a header period split across two adjacent lines (for DOCX or pre-extracted PDFs).
+        done['wrappedPeriod'] = 0
+        for entry in entries:
+            period = entry['header'].get('period')
+            if not period or period.get('extra'):
+                continue
+            parsed = parse_period(period['value'])
+            if parsed is None or parsed['end'] is not None or parsed['ongoing']:
+                continue
+            pos = order.get(period['line'])
+            if pos is None:
+                continue
+            joined = None
+            for step in (1, 2):
+                if pos + step < len(self.lines):
+                    cand = self.lines[pos + step].ref
+                    if cand not in hidden and wraps(period['value'], self.text(cand)):
+                        joined = {'value': period['value'] + ' ' + self.text(cand), 'line': period['line'], 'extra': [cand]}
+                        break
+            if joined is None:
+                for step in (1, 2):
+                    if pos - step >= 0:
+                        prev = self.lines[pos - step].ref
+                        if prev not in hidden and wraps(self.text(prev), period['value']):
+                            joined = {'value': self.text(prev) + ' ' + period['value'], 'line': prev, 'extra': [period['line']]}
+                            break
+            if joined is not None:
+                entry['header']['period'] = joined
+                done['wrappedPeriod'] += 1
         # 4. The job title cut off an employer value that holds the whole «employer, title» line.
         done['employerCut'] = 0
         for entry in entries:
@@ -726,10 +795,12 @@ class Import:
         done['sameHeader'] = sum(1 for entry in entries if entry['header'].get('employer') and entry['header'].get('jobTitle')
                                  and fold(entry['header']['employer']['value']) == fold(entry['header']['jobTitle']['value']))
         # 5. A piece of header lines only, when its job has another entry, is no entry.
-        heads = {header['line'] for entry in entries for header in entry['header'].values() if header}
+        heads = {ref for entry in entries for header in entry['header'].values() if header
+                 for ref in (header['line'], *(header.get('extra') or ()))}
         kept = []
         for entry in entries:
-            content = [ref for ref in entry['lines'] if ref not in hidden and ref not in heads and not self.period_only(ref)]
+            content = [ref for ref in entry['lines'] if ref not in hidden and ref not in heads
+                       and not self.non_task_noise(self.text(ref))]
             job = tuple((entry['header'].get(name) or {}).get('line') for name in ('employer', 'period'))
             shared = any(other is not entry and job != (None, None) and job == tuple(
                 (other['header'].get(name) or {}).get('line') for name in ('employer', 'period')) for other in entries)
@@ -966,7 +1037,7 @@ class Import:
     def take_entry(self, index, reply):
         entry = self.map['entries'][index]
         header = entry['header']
-        header_lines = {value['line'] for value in header.values() if value}
+        header_lines = {ref for value in header.values() if value for ref in (value['line'], *(value.get('extra') or ()))}
         own = [ref for ref in entry['lines'] if ref not in self.hidden]
         if L3:
             # A line that ends with a colon is shown to the entry's call and may hold content («Shop on Node.js:»):
@@ -987,7 +1058,7 @@ class Import:
                 self.notes['dropped'].append({'block': 'projects', 'pointer': 'period', 'why': 'period does not parse'})
             else:
                 value['period'] = parsed
-                evidence[pointer(*base, 'period')] = self.spans([period['line']])
+                evidence[pointer(*base, 'period')] = self.spans([period['line'], *(period.get('extra') or ())])
         project = reply.get('project') or {}
         name = self.short('projects', 'name', project.get('name'), scope, evidence)
         if name and employer and fold(name).strip(' "') == fold(employer).strip(' "'):
@@ -1028,6 +1099,12 @@ class Import:
                 path = pointer(*base, key, len(value[key]), 'value')
                 text = self.long('projects', path, item, own, evidence, cited)
                 if text:
+                    if self.non_task_noise(text):
+                        if self.page_noise_text(text):
+                            self.hidden.update(self.locate(text, own))
+                        evidence.pop(path, None)
+                        self.notes['dropped'].append({'block': 'projects', 'pointer': path, 'why': 'not a task or result'})
+                        continue
                     value[key].append({'value': text})
         if FIXES:
             cited -= self.whole(index, value, evidence, cited - header_lines)
@@ -1035,12 +1112,22 @@ class Import:
         left = [ref for ref in own if ref not in cited and ref not in header_lines and ref not in self.labels
                 and any(char.isalnum() for char in without_form(self.text(ref)))
                 and not LABEL_ONLY.match(' '.join(without_form(self.text(ref)).split()))]
+        # Page counters and CV-updated footers are hidden; bare periods and tenure durations are never tasks.
+        page_noise = [ref for ref in left if self.page_noise_text(self.text(ref))]
+        if page_noise:
+            self.hidden.update(page_noise)
+            entry['lines'] = [ref for ref in entry['lines'] if ref not in page_noise]
+            left = [ref for ref in left if ref not in page_noise]
+        left = [ref for ref in left if not self.period_only(ref) and not self.duration_only(ref)]
         if FIXES:
-            # A line no value cites that stands between this entry's header lines is an employer detail (city,
-            # industry, site): kept as «other», not shown as a bullet.
+            # A line no value cites that stands between this entry's header lines (before any cited content line) is an
+            # employer detail (city, industry, site): kept as «other», not shown as a bullet.
             marks = sorted(self.data.order[ref] for ref in header_lines)
+            cited_body = [self.data.order[ref] for ref in cited - header_lines if ref in self.data.order]
             zone = [(upper, lower) for upper, lower in zip(marks, marks[1:]) if 1 < lower - upper <= ZONE_GAP + 1]
-            between = [ref for ref in left if any(upper < self.data.order[ref] < lower for upper, lower in zone)]
+            between = [ref for ref in left if any(upper < self.data.order[ref] < lower
+                                                  and not any(upper < pos < self.data.order[ref] for pos in cited_body)
+                                                  for upper, lower in zone)]
             if between:
                 self.details = [*getattr(self, 'details', []), *between]
                 self.notes['map'].setdefault('tidy', {})['details'] = self.notes['map'].get('tidy', {}).get('details', 0) + len(between)
@@ -1049,7 +1136,7 @@ class Import:
                 self.hidden.update(between)
         for group in self.items(left):
             text = self.copy(group)
-            if not text:
+            if not text or self.non_task_noise(text):
                 continue
             path = pointer(*base, 'tasks', len(value['tasks']), 'value')
             value['tasks'].append({'value': text})
@@ -1197,14 +1284,16 @@ class Import:
                 continue
             have = set().union(*(words(text) for text in strings(entry['value'])))
             text = fold(' '.join(strings(entry['value'])))
-            for ref in [*entry['lines'], *(header['line'] for header in entry['header'].values() if header)]:
+            for ref in [*entry['lines'], *(ref for header in entry['header'].values() if header
+                                           for ref in (header['line'], *(header.get('extra') or ())))]:
                 entry_of.setdefault(ref, []).append((number, have, text))
             number += 1
         found = []
         heads, number = [], 0
         for entry in self.map['entries']:
             if entry.get('value') is not None:
-                heads += [(header['line'], number) for header in entry['header'].values() if header]
+                heads += [(ref, number) for header in entry['header'].values() if header
+                          for ref in (header['line'], *(header.get('extra') or ()))]
                 number += 1
         for ref in getattr(self, 'details', []):
             # The details of a job go to the first entry whose header line stands nearest.
@@ -1246,10 +1335,40 @@ class Import:
                 self.other.append({'owner': owner, 'kind': kind, 'refs': [ref]})
 
     def assemble(self):
+        def has_content(value):
+            return bool(value.get('project') or value.get('technologies') or value.get('role_details')
+                        or value.get('tasks') or value.get('results'))
+
+        def job_keys(entry):
+            value, header = entry['value'], entry['header']
+            keys = set()
+            company = fold(value.get('company') or '')
+            role = fold(value.get('role') or '')
+            if company:
+                keys.add(('cr', company, role))
+                period = (value.get('period') or {}).get('raw') or ''
+                if period:
+                    keys.add(('cp', company, fold(period)))
+            emp_line = (header.get('employer') or {}).get('line')
+            if emp_line:
+                keys.add(('el', emp_line))
+            return keys
+
+        entries = self.map['entries']
+        populated = set()
+        for entry in entries:
+            if entry.get('value') is not None and has_content(entry['value']):
+                populated.update(job_keys(entry))
         items, evidence = [], {}
-        for entry in self.map['entries']:
+        for entry in entries:
             value = entry.get('value')
             if value is None:
+                continue
+            if not has_content(value) and (job_keys(entry) & populated):
+                # A content-less card for a job that already has another card (e.g., an employer header block).
+                entry['value'] = None
+                self.notes['map'].setdefault('tidy', {})['emptyDuplicate'] = (
+                    self.notes['map'].get('tidy', {}).get('emptyDuplicate', 0) + 1)
                 continue
             index = len(items)
             for path, spans in entry['evidence'].items():
